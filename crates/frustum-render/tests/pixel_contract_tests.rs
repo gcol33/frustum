@@ -4,8 +4,8 @@
 
 use frustum_core::scene::{Bounds, Scene};
 use frustum_core::{
-    AxisBounds, AxisBundle, Camera, Light, Material, Mesh, PointCloud, Polyline,
-    ScalarMappedMaterial, SolidMaterial, TickSpec,
+    marching_cubes, AxisBounds, AxisBundle, Camera, Light, Material, Mesh, PointCloud, Polyline,
+    ScalarMappedMaterial, SolidMaterial, TickSpec, Volume,
 };
 use frustum_render::{
     compare_for_regression, render_to_png, render_with_audit, RegressionTolerance, RenderConfig,
@@ -371,4 +371,33 @@ fn test_non_finite_projection_is_reported() {
     );
     let a = audit(&Scene::new(ortho_camera(), bounds()).add_mesh(mesh));
     assert!(a.geometry.has_invalid_values);
+}
+
+#[test]
+fn test_flipped_signed_distance_sphere_shows_its_near_side() {
+    let n = 32;
+    let step = 2.0 / (n - 1) as f32;
+    let at = |i: usize| i as f32 * step - 1.0;
+    let mut values = Vec::with_capacity(n * n * n);
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                values.push((at(x).powi(2) + at(y).powi(2) + at(z).powi(2)).sqrt() - 0.7);
+            }
+        }
+    }
+    let sdf = Volume::new(values, [n; 3], [step; 3], [-1.0; 3]);
+    let sphere = marching_cubes(&sdf, 0.0);
+
+    // World z of the drawn surface point nearest to the camera
+    let camera = ortho_camera();
+    let nearest_z = |mesh: Mesh| {
+        let bundle = audit(&Scene::new(ortho_camera(), bounds()).add_mesh(mesh));
+        camera.position[2] - camera.near - bundle.geometry.depth_stats.min * (camera.far - camera.near)
+    };
+
+    let front = nearest_z(sphere.clone().flipped());
+    assert!((front - 0.7).abs() < 0.02, "flipped sphere starts at z = {}", front);
+    let back = nearest_z(sphere);
+    assert!(back < 0.05, "unflipped sphere starts at z = {}", back);
 }

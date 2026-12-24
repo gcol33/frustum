@@ -37,9 +37,10 @@ fn main() {
         origin,
     };
 
-    // Extract isosurface at distance = 0
+    // Extract isosurface at distance = 0. The surface faces lower values,
+    // which lie inside the sphere, so it is flipped to face outward.
     println!("Extracting isosurface...");
-    let mesh = marching_cubes(&volume, 0.0).with_material("sphere_mat");
+    let mesh = marching_cubes(&volume, 0.0).flipped().with_material("sphere_mat");
 
     println!(
         "Generated mesh: {} vertices, {} triangles",

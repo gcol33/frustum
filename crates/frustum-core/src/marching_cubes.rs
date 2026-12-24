@@ -88,6 +88,29 @@ impl Volume {
 ///
 /// Returns a `Mesh` with positions, indices, and gradient-based normals.
 /// The mesh has no material_id assigned; the caller must set one before rendering.
+///
+/// # Orientation
+///
+/// Normals are the normalized negative gradient, and triangles are wound
+/// counter-clockwise seen from the side the normals point to. The front of
+/// the surface therefore faces lower values: it points outward for fields
+/// that are higher inside the object, such as a density. The renderer culls
+/// back faces, so for fields that are lower inside, such as a signed
+/// distance, turn the mesh around with [`Mesh::flipped`]:
+///
+/// ```
+/// use frustum_core::{marching_cubes, Volume};
+///
+/// // Signed distance to the plane x = 0.5, negative for smaller x
+/// let sdf = Volume::new(
+///     vec![-0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5],
+///     [2, 2, 2],
+///     [1.0; 3],
+///     [0.0; 3],
+/// );
+/// let mesh = marching_cubes(&sdf, 0.0).flipped();
+/// assert_eq!(mesh.normals.unwrap()[..3], [1.0, 0.0, 0.0]);
+/// ```
 pub fn marching_cubes(volume: &Volume, iso_value: f32) -> Mesh {
     let [nx, ny, nz] = volume.dimensions;
 
@@ -575,7 +598,8 @@ pub struct IsoSurface {
 /// Extract multiple isosurfaces from a single volume.
 ///
 /// This is a convenience function that calls `marching_cubes` for each iso-value
-/// and returns the results with their associated iso-values.
+/// and returns the results with their associated iso-values. Every surface
+/// faces lower values, as described for [`marching_cubes`].
 ///
 /// Use cases:
 /// - Layered structures (e.g., nested shells)
@@ -712,6 +736,7 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec3;
 
     #[test]
     fn test_sphere_isosurface() {
@@ -749,6 +774,66 @@ mod tests {
         // Triangle count should be reasonable for a sphere
         let tri_count = mesh.indices.len() / 3;
         assert!(tri_count > 100, "Expected more triangles for sphere, got {}", tri_count);
+    }
+
+    /// Volume of `f(distance to the origin)` on [-1, 1]^3.
+    fn radial_volume(f: impl Fn(f32) -> f32) -> Volume {
+        let size = 20;
+        let step = 2.0 / (size - 1) as f32;
+        let at = |i: usize| i as f32 * step - 1.0;
+        let mut values = Vec::with_capacity(size * size * size);
+        for z in 0..size {
+            for y in 0..size {
+                for x in 0..size {
+                    values.push(f((at(x).powi(2) + at(y).powi(2) + at(z).powi(2)).sqrt()));
+                }
+            }
+        }
+        Volume::new(values, [size; 3], [step; 3], [-1.0; 3])
+    }
+
+    /// +1 if all triangles and normals of a surface around the origin face
+    /// away from it, -1 if all face towards it; panics when they disagree.
+    fn orientation(mesh: &Mesh) -> i32 {
+        let vec3 = |values: &[f32], i: usize| Vec3::from_slice(&values[3 * i..]);
+        let normals = mesh.normals.as_ref().expect("mesh has normals");
+        let mut outward = 0;
+        let mut inward = 0;
+        let mut count = |d: f32| if d > 0.0 { outward += 1 } else { inward += 1 };
+
+        for triangle in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| vec3(&mesh.positions, triangle[k] as usize));
+            let area = (b - a).cross(c - a);
+            if area.length() > 1e-6 {
+                count(area.dot(a + b + c));
+            }
+        }
+        for i in 0..mesh.vertex_count() {
+            count(vec3(normals, i).dot(vec3(&mesh.positions, i)));
+        }
+
+        assert!(outward + inward > 0, "empty surface");
+        assert!(outward == 0 || inward == 0, "{} outward, {} inward", outward, inward);
+        if outward > 0 { 1 } else { -1 }
+    }
+
+    #[test]
+    fn test_surface_faces_lower_values() {
+        let density = marching_cubes(&radial_volume(|r| 0.7 - r), 0.0);
+        assert_eq!(orientation(&density), 1);
+
+        let signed_distance = marching_cubes(&radial_volume(|r| r - 0.7), 0.0);
+        assert_eq!(orientation(&signed_distance), -1);
+    }
+
+    #[test]
+    fn test_flipped_signed_distance_surface_faces_outward() {
+        for surface in marching_cubes_multi(&radial_volume(|r| r - 0.7), &[-0.3, 0.0]) {
+            assert_eq!(orientation(&surface.mesh.clone().flipped()), 1);
+            let twice = surface.mesh.clone().flipped().flipped();
+            assert_eq!(twice.indices, surface.mesh.indices);
+            assert_eq!(twice.normals, surface.mesh.normals);
+        }
     }
 
     #[test]

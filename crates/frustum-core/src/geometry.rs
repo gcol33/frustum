@@ -419,6 +419,23 @@ impl Mesh {
         self
     }
 
+    /// Turn the surface inside out: reverse the winding of every triangle and
+    /// negate the vertex normals.
+    ///
+    /// Meshes are drawn from their front side only, so this selects which
+    /// side of a surface is visible and lit.
+    pub fn flipped(mut self) -> Self {
+        for triangle in self.indices.chunks_exact_mut(3) {
+            triangle.swap(1, 2);
+        }
+        if let Some(normals) = &mut self.normals {
+            for component in normals {
+                *component = -*component;
+            }
+        }
+        self
+    }
+
     /// Number of vertices in the mesh.
     pub fn vertex_count(&self) -> usize {
         self.positions.len() / 3

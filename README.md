@@ -70,6 +70,8 @@ let volume = Volume::new(values, [32, 32, 32], [0.0645; 3], [-1.0; 3]);
 let mesh = marching_cubes(&volume, 0.0);
 ```
 
+The surface faces the side with lower values, and only the front of a mesh is drawn. A field that is higher inside the object, such as a density, gives a surface that faces outward. For a field that is lower inside, such as a signed distance, turn the mesh around with `marching_cubes(&volume, 0.0).flipped()`.
+
 The volume has to be at least 2 cells in each dimension. `crates/frustum-render/examples/marching_cubes.rs` builds the signed distance field of a sphere and renders its zero level set.
 
 ## Checking a render

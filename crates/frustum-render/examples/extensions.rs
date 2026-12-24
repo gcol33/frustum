@@ -76,7 +76,8 @@ fn main() {
                 SolidMaterial::with_alpha(&material_id, [colors[i][0], colors[i][1], colors[i][2], 0.7]),
             ));
 
-            let mut mesh = surface.mesh.clone();
+            // Distances are lower inside, so the shells are flipped to face outward
+            let mut mesh = surface.mesh.clone().flipped();
             mesh.material_id = Some(material_id);
             scene = scene.add_mesh(mesh);
         }

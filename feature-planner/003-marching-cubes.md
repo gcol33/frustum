@@ -153,6 +153,15 @@ Face normals (triangle cross-products) and averaged face normals are explicitly 
 
 Normals are part of the generator's output, not derived by the renderer.
 
+#### Orientation
+
+The normal formula fixes which side of the surface is the front: normals point towards lower values, and triangles are wound counter-clockwise seen from that side.
+
+- Fields that are higher inside the object (density, probability): the surface faces outward
+- Fields that are lower inside the object (signed distance): the surface faces inward, and the renderer culls it when seen from outside
+
+`Mesh::flipped()` reverses winding and normals together, and is applied explicitly by the caller for fields of the second kind.
+
 ---
 
 ### World-space mapping
