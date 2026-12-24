@@ -925,7 +925,7 @@ fn test_audit_bundle_generation() {
     assert!(png_data.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
 
     // Audit should contain valid data
-    assert!(!audit.metadata.scene_hash.is_empty());
+    assert_eq!(audit.metadata.scene_hash, scene.content_hash().unwrap());
     assert_eq!(audit.metadata.resolution, [config.width, config.height]);
     assert!(audit.metadata.primitive_counts.total_triangles > 0);
 

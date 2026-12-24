@@ -22,7 +22,8 @@ pub struct AuditBundle {
 /// Structural metadata about the render.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderMetadata {
-    /// Hash of the scene JSON for identity checking.
+    /// Hash of the scene JSON for identity checking, as computed by
+    /// [`frustum_core::Scene::content_hash`].
     pub scene_hash: String,
     /// Frustum schema version.
     pub schema_version: String,

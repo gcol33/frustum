@@ -14,8 +14,6 @@ mod screen;
 use bytemuck::{Pod, Zeroable};
 use frustum_core::Scene;
 use glam::{Mat4, Vec3};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
@@ -41,6 +39,8 @@ pub enum RenderError {
     BufferMapping,
     #[error("Invalid scene: {0}")]
     InvalidScene(#[from] frustum_core::SceneError),
+    #[error("Failed to serialize scene: {0}")]
+    SceneSerialization(#[from] serde_json::Error),
 }
 
 /// Render configuration.
@@ -613,15 +613,9 @@ async fn render_with_audit_async(
         }
     }
 
-    // Compute scene hash
-    let scene_json = scene.to_json().unwrap_or_default();
-    let mut hasher = DefaultHasher::new();
-    scene_json.hash(&mut hasher);
-    let scene_hash = format!("{:016x}", hasher.finish());
-
     // Build metadata
     let metadata = RenderMetadata {
-        scene_hash,
+        scene_hash: scene.content_hash()?,
         schema_version: "frustum/scene/v1".to_string(),
         renderer_version: env!("CARGO_PKG_VERSION").to_string(),
         backend: renderer.metadata.backend.clone(),
