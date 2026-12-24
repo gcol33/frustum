@@ -112,6 +112,22 @@ fn test_audit_of_invalid_mesh_is_an_error() {
     assert!(render_with_audit(&scene, &config(BLACK)).is_err());
 }
 
+#[test]
+fn test_view_along_the_up_vector_is_an_error() {
+    let top_down = |up: [f32; 3]| {
+        let mut camera = Camera::orthographic([0.0, 5.0, 0.0], [0.0, 0.0, 0.0], 2.0);
+        camera.up = up;
+        Scene::new(camera, bounds()).add_point_cloud(PointCloud::new(vec![0.0; 3], 20.0))
+    };
+
+    let parallel = top_down([0.0, 1.0, 0.0]);
+    let message = render_to_png(&parallel, &config(BLACK)).map(|_| ()).unwrap_err().to_string();
+    assert!(message.contains("`up`"), "message: {}", message);
+    assert!(render_with_audit(&parallel, &config(BLACK)).is_err());
+
+    assert!(is_lit(&render(&top_down([0.0, 0.0, -1.0]), BLACK), 100, 100));
+}
+
 // ============================================================================
 // Colour space
 // ============================================================================

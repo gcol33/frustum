@@ -30,7 +30,7 @@ cargo add frustum-core frustum-render
 
 The crates use the 2021 edition. Taking both from crates.io keeps one copy of `frustum-core` in the build, since `frustum-render` depends on the published one.
 
-Rendering needs a GPU adapter that wgpu can open; without one `render_to_png()` returns `RenderError::AdapterCreation`. Rendering is headless and needs no window or display. A scene whose arrays do not fit together, such as a mesh index past the last vertex or normals of a different length than the positions, is rejected with `RenderError::InvalidScene` before anything is drawn; `Scene::validate()` runs the same check on its own.
+Rendering needs a GPU adapter that wgpu can open; without one `render_to_png()` returns `RenderError::AdapterCreation`. Rendering is headless and needs no window or display. A scene whose arrays do not fit together, such as a mesh index past the last vertex or normals of a different length than the positions, is rejected with `RenderError::InvalidScene` before anything is drawn, and so is a camera that defines no view, such as one whose `up` vector is parallel to its view direction; `Scene::validate()` runs the same check on its own.
 
 ## Usage
 
@@ -57,7 +57,7 @@ fn main() {
 }
 ```
 
-Positions are x, y, z triples in a right-handed coordinate system with y up and the camera looking down its negative z axis. The default `RenderConfig` is 800 by 600 pixels on a white background. This scene has no light and no material, so the triangle is drawn in the default flat grey.
+Positions are x, y, z triples in a right-handed coordinate system with y up and the camera looking down its negative z axis. Both camera constructors set `up` to the y axis, so a view straight down that axis needs another one, such as `camera.up = [0.0, 0.0, -1.0]`. The default `RenderConfig` is 800 by 600 pixels on a white background. This scene has no light and no material, so the triangle is drawn in the default flat grey.
 
 A material is added to the scene with `add_material()` and attached to an element by its id, as in `crates/frustum-render/examples/materials.rs`. A light is set with `with_light()`, as in `examples/lighting.rs`.
 

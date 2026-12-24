@@ -1,20 +1,25 @@
-//! Structural validation of a scene's geometry arrays.
+//! Validation of a scene's camera and of the structure of its geometry arrays.
 //!
-//! A scene that passes [`Scene::validate`] can be traversed without bounds
-//! checks: every flattened array holds whole triples, every mesh index
+//! A scene that passes [`Scene::validate`] has a camera that defines a view
+//! and can be traversed without bounds checks: every flattened array holds whole triples, every mesh index
 //! refers to an existing vertex, and per-vertex attributes have one entry
 //! per vertex.
 
 use thiserror::Error;
 
+use crate::camera::CameraError;
 use crate::geometry::{Mesh, PointCloud, Polyline};
 use crate::scene::{Scene, SceneElement};
 
-/// A structural defect in a scene, naming the element and field at fault.
+/// A defect in a scene, naming the camera field or the element and field at
+/// fault.
 ///
 /// `element` is the position of the element in [`Scene::elements`].
 #[derive(Error, Debug, Clone, PartialEq)]
 pub enum SceneError {
+    /// The camera does not define a view.
+    #[error(transparent)]
+    Camera(#[from] CameraError),
     /// A flattened array of 3-vectors or of triangle indices has a length
     /// that is not a multiple of 3.
     #[error("element {element} ({kind}): `{field}` has length {len}, which is not a multiple of 3")]
@@ -136,11 +141,12 @@ impl ElementCheck {
 }
 
 impl Scene {
-    /// Check the structure of every element's arrays.
+    /// Check the camera and the structure of every element's arrays.
     ///
     /// Returns the first defect found. Coordinate values are not inspected:
     /// non-finite or out-of-bounds positions leave the arrays well formed.
     pub fn validate(&self) -> Result<(), SceneError> {
+        self.camera.validate()?;
         for (element, item) in self.elements.iter().enumerate() {
             match item {
                 SceneElement::Mesh(mesh) => ElementCheck { element, kind: "mesh" }.mesh(mesh)?,
@@ -190,6 +196,16 @@ mod tests {
             .add_polyline(Polyline::new(triangle(), 1.0))
             .add_axes(AxisBundle::new("axes", AxisBounds { min: [0.0; 3], max: [1.0; 3] }));
         assert_eq!(scene.validate(), Ok(()));
+    }
+
+    #[test]
+    fn test_invalid_camera_is_rejected() {
+        let mut scene = scene();
+        scene.camera.up = [0.0, 0.0, 1.0];
+        assert_eq!(
+            scene.validate(),
+            Err(SceneError::Camera(CameraError::UpParallelToView { up: [0.0, 0.0, 1.0] }))
+        );
     }
 
     #[test]

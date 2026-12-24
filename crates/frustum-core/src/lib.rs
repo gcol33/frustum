@@ -11,7 +11,7 @@ pub mod materials;
 pub mod scene;
 pub mod validate;
 
-pub use camera::{Camera, Projection};
+pub use camera::{Camera, CameraError, Projection};
 pub use geometry::{Axis, AxisBounds, AxisBundle, Label, LabelSpec, Mesh, PointCloud, Polyline, TickSpec};
 pub use lighting::Light;
 pub use marching_cubes::{marching_cubes, marching_cubes_multi, IsoSurface, Volume};

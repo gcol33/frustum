@@ -139,40 +139,14 @@ fn check_scene_invariants(
     ));
 }
 
-/// Camera invariants: geometry visible, not everything clipped, no NaN projections.
+/// Camera invariants: camera defines a view, geometry visible, not everything clipped, no NaN projections.
 fn check_camera_invariants(
     scene: &Scene,
     geometry: &GeometryProbes,
     results: &mut InvariantResults,
 ) {
-    // Check camera position != target
-    let cam = &scene.camera;
-    let dist = ((cam.position[0] - cam.target[0]).powi(2)
-        + (cam.position[1] - cam.target[1]).powi(2)
-        + (cam.position[2] - cam.target[2]).powi(2))
-    .sqrt();
-
-    if dist < 1e-6 {
-        results.error(
-            InvariantCategory::Camera,
-            "Camera position equals target (degenerate view)",
-        );
-    }
-
-    // Check near < far
-    if cam.near >= cam.far {
-        results.error(
-            InvariantCategory::Camera,
-            format!("Camera near ({}) >= far ({})", cam.near, cam.far),
-        );
-    }
-
-    // Check near > 0
-    if cam.near <= 0.0 {
-        results.error(
-            InvariantCategory::Camera,
-            format!("Camera near plane ({}) must be positive", cam.near),
-        );
+    if let Err(defect) = scene.camera.validate() {
+        results.error(InvariantCategory::Camera, defect.to_string());
     }
 
     // Check geometry visibility
