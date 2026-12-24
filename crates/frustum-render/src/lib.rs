@@ -3,15 +3,17 @@
 //! GPU rendering backend for Frustum using wgpu.
 
 pub mod audit;
+mod batch;
 pub mod font;
 pub mod invariants;
 pub mod metrics;
 pub mod primitives;
+mod probes;
+mod screen;
 
 use bytemuck::{Pod, Zeroable};
 use frustum_core::Scene;
-use glam::Mat4;
-use std::borrow::Cow;
+use glam::{Mat4, Vec3};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use thiserror::Error;
@@ -19,7 +21,12 @@ use wgpu::util::DeviceExt;
 
 pub use audit::AuditBundle;
 pub use invariants::{compare_for_regression, RegressionResult, RegressionTolerance};
-pub use primitives::{ExpandedLabel, SimpleVertex, TextVertex};
+#[allow(deprecated)]
+pub use primitives::SimpleVertex;
+pub use primitives::{ExpandedLabel, TextVertex};
+
+use batch::SceneBatches;
+use screen::{PointInstance, ScreenQuadPipeline, SegmentInstance, COLOR_FORMAT, DEPTH_FORMAT};
 
 /// Errors that can occur during rendering.
 #[derive(Error, Debug)]
@@ -32,6 +39,8 @@ pub enum RenderError {
     PngEncoding(#[from] image::ImageError),
     #[error("Buffer mapping failed")]
     BufferMapping,
+    #[error("Invalid scene: {0}")]
+    InvalidScene(#[from] frustum_core::SceneError),
 }
 
 /// Render configuration.
@@ -41,7 +50,8 @@ pub struct RenderConfig {
     pub width: u32,
     /// Output height in pixels.
     pub height: u32,
-    /// Background color as RGBA (0.0 to 1.0).
+    /// Background color as sRGB-encoded RGBA (0.0 to 1.0). An opaque
+    /// background appears in the image with exactly these values.
     pub background: [f32; 4],
 }
 
@@ -64,7 +74,7 @@ pub const NO_CMAP: [f32; 2] = [-1.0, -1.0];
 /// `cmap` is `[t, row]`: the fragment shader samples row `row` of the
 /// colormap texture at `t` in [0, 1], interpolating `t` across the
 /// triangle so a coarse mesh still shows the colormap exactly. A negative
-/// `row` or `t` selects `color` instead.
+/// `row` or `t` selects `color` instead. `color` is sRGB-encoded.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct Vertex {
@@ -97,11 +107,54 @@ struct Uniforms {
     light_config: [f32; 4],    // 16 bytes: x = enabled (0 or 1), yzw unused
 }
 
+impl Uniforms {
+    /// Uniforms for a frame; without a light, meshes are drawn unshaded.
+    fn new(view_proj: Mat4, light: Option<&frustum_core::Light>) -> Self {
+        let (direction, intensity, enabled) = match light {
+            Some(l) => (l.direction, l.intensity, if l.enabled { 1.0 } else { 0.0 }),
+            None => ([0.0, 0.0, 1.0], 0.0, 0.0),
+        };
+        Self {
+            view_proj: view_proj.to_cols_array_2d(),
+            light_dir: [direction[0], direction[1], direction[2], intensity],
+            light_config: [enabled, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
 /// Render metadata for debugging/reproducibility.
 #[derive(Debug, Clone)]
 pub struct RenderMetadata {
     pub backend: String,
     pub adapter_name: String,
+}
+
+/// Camera transform of a frame and the world-space camera axes that
+/// billboards align to.
+struct View {
+    view_proj: Mat4,
+    right: Vec3,
+    up: Vec3,
+}
+
+impl View {
+    fn of(camera: &frustum_core::Camera, config: &RenderConfig) -> Self {
+        let aspect_ratio = config.width as f32 / config.height as f32;
+        let (right, up) = compute_camera_basis(camera);
+        Self {
+            view_proj: camera.view_projection_matrix(aspect_ratio),
+            right,
+            up,
+        }
+    }
+}
+
+/// What is read back from a rendered frame.
+struct Frame {
+    /// RGBA8 pixels, sRGB-encoded, row by row from the top.
+    pixels: Vec<u8>,
+    /// Depth buffer in the same pixel order, when it was requested.
+    depth: Option<Vec<f32>>,
 }
 
 /// Internal renderer state with mesh, point, line, and text pipelines.
@@ -111,8 +164,8 @@ struct Renderer {
     mesh_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
-    point_pipeline: primitives::PointPipeline,
-    line_pipeline: primitives::LinePipeline,
+    point_pipeline: ScreenQuadPipeline<PointInstance>,
+    line_pipeline: ScreenQuadPipeline<SegmentInstance>,
     text_pipeline: primitives::TextPipeline,
     metadata: RenderMetadata,
 }
@@ -149,12 +202,7 @@ impl Renderer {
             .request_device(&wgpu::DeviceDescriptor::default(), None)
             .await?;
 
-        // Load shader
-        let shader_source = include_str!("shaders/basic.wgsl");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Basic Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
-        });
+        let shader = screen::create_shader(&device, "Basic Shader", &[include_str!("shaders/basic.wgsl")]);
 
         // Create uniform buffer
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -240,7 +288,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    format: COLOR_FORMAT,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -256,7 +304,7 @@ impl Renderer {
                 conservative: false,
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
+                format: DEPTH_FORMAT,
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::Less,
                 stencil: wgpu::StencilState::default(),
@@ -267,9 +315,8 @@ impl Renderer {
             cache: None,
         });
 
-        // Create point, line, and text pipelines
-        let point_pipeline = primitives::PointPipeline::new(&device);
-        let line_pipeline = primitives::LinePipeline::new(&device);
+        let point_pipeline = ScreenQuadPipeline::new(&device);
+        let line_pipeline = ScreenQuadPipeline::new(&device);
         let text_pipeline = primitives::TextPipeline::new(&device, &queue);
 
         Ok(Self {
@@ -285,269 +332,108 @@ impl Renderer {
         })
     }
 
-    fn render_vertices(
-        &self,
-        vertices: &[Vertex],
-        indices: Option<&[u32]>,
-        view_proj: Mat4,
-        light: Option<&frustum_core::Light>,
-        config: &RenderConfig,
-    ) -> Result<Vec<u8>, RenderError> {
-        let width = config.width;
-        let height = config.height;
-
-        // Update uniform buffer with lighting from scene
-        let (light_dir, intensity, enabled) = if let Some(l) = light {
-            (l.direction, l.intensity, if l.enabled { 1.0 } else { 0.0 })
-        } else {
-            // No light: disabled
-            ([0.0, 0.0, 1.0], 0.0, 0.0)
-        };
-        let uniforms = Uniforms {
-            view_proj: view_proj.to_cols_array_2d(),
-            light_dir: [light_dir[0], light_dir[1], light_dir[2], intensity],
-            light_config: [enabled, 0.0, 0.0, 0.0],
-        };
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
-
-        // Create vertex buffer
-        let vertex_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Vertex Buffer"),
-                contents: bytemuck::cast_slice(vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-        // Create index buffer if provided
-        let index_buffer = indices.map(|idx| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Index Buffer"),
-                    contents: bytemuck::cast_slice(idx),
-                    usage: wgpu::BufferUsages::INDEX,
-                })
-        });
-
-        // Create output texture
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Output Texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+    /// A render target of the frame's size that can be read back.
+    fn create_target(&self, label: &str, format: wgpu::TextureFormat, config: &RenderConfig) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: frame_extent(config),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
-        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        })
+    }
 
-        // Create depth texture
-        let depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Depth Texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Create readback buffer
-        let bytes_per_row = (width * 4).next_multiple_of(256);
-        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Output Buffer"),
-            size: (bytes_per_row * height) as u64,
+    /// Queue a copy of one aspect of a 4-byte-per-pixel target into a new
+    /// buffer that [`Renderer::read_rows`] can read after submission.
+    fn copy_to_buffer(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        aspect: wgpu::TextureAspect,
+        config: &RenderConfig,
+    ) -> wgpu::Buffer {
+        let bytes_per_row = padded_bytes_per_row(config);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Readback Buffer"),
+            size: (bytes_per_row * config.height) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-
-        // Create command encoder and render
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Render Encoder"),
-            });
-
-        {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &texture_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: config.background[0] as f64,
-                            g: config.background[1] as f64,
-                            b: config.background[2] as f64,
-                            a: config.background[3] as f64,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            if !vertices.is_empty() {
-                render_pass.set_pipeline(&self.mesh_pipeline);
-                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-
-                if let Some(ref idx_buf) = index_buffer {
-                    render_pass.set_index_buffer(idx_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    render_pass.draw_indexed(0..indices.unwrap().len() as u32, 0, 0..1);
-                } else {
-                    render_pass.draw(0..vertices.len() as u32, 0..1);
-                }
-            }
-        }
-
-        // Copy texture to buffer
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &texture,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+                aspect,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &output_buffer,
+                buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
+                    rows_per_image: Some(config.height),
                 },
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            frame_extent(config),
         );
+        buffer
+    }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
-
-        // Map buffer and read data
-        let buffer_slice = output_buffer.slice(..);
+    /// Read a buffer filled by [`Renderer::copy_to_buffer`], dropping the
+    /// padding at the end of each row.
+    fn read_rows(&self, buffer: &wgpu::Buffer, config: &RenderConfig) -> Result<Vec<u8>, RenderError> {
+        let slice = buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            tx.send(result).unwrap();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
         });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()
-            .unwrap()
+            .map_err(|_| RenderError::BufferMapping)?
             .map_err(|_| RenderError::BufferMapping)?;
 
-        let data = buffer_slice.get_mapped_range();
-
-        // Remove padding from rows
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for y in 0..height {
-            let start = (y * bytes_per_row) as usize;
-            let end = start + (width * 4) as usize;
-            pixels.extend_from_slice(&data[start..end]);
+        let data = slice.get_mapped_range();
+        let row_bytes = (config.width * 4) as usize;
+        let mut rows = Vec::with_capacity(row_bytes * config.height as usize);
+        for row in data.chunks(padded_bytes_per_row(config) as usize) {
+            rows.extend_from_slice(&row[..row_bytes]);
         }
-
         drop(data);
-        output_buffer.unmap();
+        buffer.unmap();
 
-        Ok(pixels)
+        Ok(rows)
     }
 
-    /// Render meshes, points, lines, and text using all pipelines.
+    /// Draw meshes, points, lines and text into a new frame and read it
+    /// back, with the depth buffer when `read_depth` is set.
     fn render_scene(
         &self,
-        mesh_vertices: &[Vertex],
-        point_vertices: &[SimpleVertex],
-        line_vertices: &[SimpleVertex],
-        labels: &[primitives::ExpandedLabel],
-        point_size: f32,
-        view_proj: Mat4,
-        camera_right: glam::Vec3,
-        camera_up: glam::Vec3,
+        batches: &SceneBatches,
+        view: &View,
         light: Option<&frustum_core::Light>,
         config: &RenderConfig,
-    ) -> Result<Vec<u8>, RenderError> {
-        let width = config.width;
-        let height = config.height;
+        read_depth: bool,
+    ) -> Result<Frame, RenderError> {
+        let viewport = [config.width, config.height];
 
-        // Update mesh uniform buffer with lighting from scene
-        let (light_dir, intensity, enabled) = if let Some(l) = light {
-            (l.direction, l.intensity, if l.enabled { 1.0 } else { 0.0 })
-        } else {
-            // No light: disabled (flat colors)
-            ([0.0, 0.0, 1.0], 0.0, 0.0)
-        };
-        let uniforms = Uniforms {
-            view_proj: view_proj.to_cols_array_2d(),
-            light_dir: [light_dir[0], light_dir[1], light_dir[2], intensity],
-            light_config: [enabled, 0.0, 0.0, 0.0],
-        };
+        let uniforms = Uniforms::new(view.view_proj, light);
         self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
 
-        // Create mesh vertex buffer
-        let mesh_vertex_buffer = if !mesh_vertices.is_empty() {
-            Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let mesh_vertex_buffer = (!batches.mesh.is_empty()).then(|| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Mesh Vertex Buffer"),
-                contents: bytemuck::cast_slice(mesh_vertices),
+                contents: bytemuck::cast_slice(&batches.mesh),
                 usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
-
-        // Create textures
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Output Texture"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            })
         });
+
+        let texture = self.create_target("Output Texture", COLOR_FORMAT, config);
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Depth Texture"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let depth_texture = self.create_target("Depth Texture", DEPTH_FORMAT, config);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bytes_per_row = (width * 4).next_multiple_of(256);
-        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Output Buffer"),
-            size: (bytes_per_row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Render Encoder"),
@@ -560,19 +446,14 @@ impl Renderer {
                     view: &texture_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: config.background[0] as f64,
-                            g: config.background[1] as f64,
-                            b: config.background[2] as f64,
-                            a: config.background[3] as f64,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color(config.background)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(probes::FAR_DEPTH),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -581,75 +462,97 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            // Render meshes
             if let Some(ref vb) = mesh_vertex_buffer {
                 render_pass.set_pipeline(&self.mesh_pipeline);
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, vb.slice(..));
-                render_pass.draw(0..mesh_vertices.len() as u32, 0..1);
+                render_pass.draw(0..batches.mesh.len() as u32, 0..1);
             }
 
-            // Render points (billboarded quads)
-            self.point_pipeline.render(&mut render_pass, &self.queue, &self.device, point_vertices, view_proj, point_size, camera_right, camera_up);
-
-            // Render lines
-            self.line_pipeline.render(&mut render_pass, &self.queue, &self.device, line_vertices, view_proj);
-
-            // Render text labels (billboarded textured quads)
-            self.text_pipeline.render(&mut render_pass, &self.queue, &self.device, labels, view_proj, camera_right, camera_up);
+            self.point_pipeline.render(&mut render_pass, &self.queue, &self.device, &batches.points, view.view_proj, viewport);
+            self.line_pipeline.render(&mut render_pass, &self.queue, &self.device, &batches.segments, view.view_proj, viewport);
+            self.text_pipeline.render(&mut render_pass, &self.queue, &self.device, &batches.labels, view.view_proj, view.right, view.up);
         }
 
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &output_buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(height) } },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        );
+        let color_buffer = self.copy_to_buffer(&mut encoder, &texture, wgpu::TextureAspect::All, config);
+        let depth_buffer = read_depth
+            .then(|| self.copy_to_buffer(&mut encoder, &depth_texture, wgpu::TextureAspect::DepthOnly, config));
 
         self.queue.submit(std::iter::once(encoder.finish()));
 
-        let buffer_slice = output_buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| { tx.send(result).unwrap(); });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv().unwrap().map_err(|_| RenderError::BufferMapping)?;
+        let pixels = self.read_rows(&color_buffer, config)?;
+        let depth = match depth_buffer {
+            Some(buffer) => Some(
+                self.read_rows(&buffer, config)?
+                    .chunks_exact(4)
+                    .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect(),
+            ),
+            None => None,
+        };
 
-        let data = buffer_slice.get_mapped_range();
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for y in 0..height {
-            let start = (y * bytes_per_row) as usize;
-            let end = start + (width * 4) as usize;
-            pixels.extend_from_slice(&data[start..end]);
-        }
-        drop(data);
-        output_buffer.unmap();
+        Ok(Frame { pixels, depth })
+    }
+}
 
-        Ok(pixels)
+fn frame_extent(config: &RenderConfig) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: config.width,
+        height: config.height,
+        depth_or_array_layers: 1,
+    }
+}
+
+/// Row length of a 4-byte-per-pixel readback buffer, padded to the
+/// alignment texture-to-buffer copies require.
+fn padded_bytes_per_row(config: &RenderConfig) -> u32 {
+    (config.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+/// Decode an sRGB-encoded colour component to linear light.
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Clear value that makes the sRGB render target store `background`
+/// unchanged: the target encodes what is written to it, so the colour is
+/// decoded first. Alpha is stored as given.
+fn clear_color(background: [f32; 4]) -> wgpu::Color {
+    wgpu::Color {
+        r: srgb_to_linear(background[0]) as f64,
+        g: srgb_to_linear(background[1]) as f64,
+        b: srgb_to_linear(background[2]) as f64,
+        a: background[3] as f64,
     }
 }
 
 /// Render a scene to a PNG image.
 ///
-/// This is the primary entry point for headless rendering.
+/// This is the primary entry point for headless rendering. Colours of
+/// materials, colormaps and the background are sRGB-encoded and appear in
+/// the image unchanged where no lighting applies; Lambertian shading is
+/// computed in linear light. Point sizes and line widths are in pixels.
+///
+/// Returns [`RenderError::InvalidScene`] when [`Scene::validate`] rejects
+/// the scene.
 pub fn render_to_png(scene: &Scene, config: &RenderConfig) -> Result<Vec<u8>, RenderError> {
     pollster::block_on(render_to_png_async(scene, config))
 }
 
 async fn render_to_png_async(scene: &Scene, config: &RenderConfig) -> Result<Vec<u8>, RenderError> {
+    scene.validate()?;
     let renderer = Renderer::new().await?;
 
-    let aspect_ratio = config.width as f32 / config.height as f32;
-    let view_proj = scene.camera.view_projection_matrix(aspect_ratio);
+    let batches = batch::build_batches(scene);
+    let view = View::of(&scene.camera, config);
+    let frame = renderer.render_scene(&batches, &view, scene.light.as_ref(), config, false)?;
 
-    // Compute camera basis vectors for billboarding
-    let (camera_right, camera_up) = compute_camera_basis(&scene.camera);
-
-    // Convert scene elements to vertices
-    let (mesh_vertices, point_vertices, line_vertices, labels, point_size) = scene_to_vertices(scene);
-
-    let pixels = renderer.render_scene(&mesh_vertices, &point_vertices, &line_vertices, &labels, point_size, view_proj, camera_right, camera_up, scene.light.as_ref(), config)?;
-
-    // Encode to PNG
-    encode_png(&pixels, config.width, config.height)
+    encode_png(&frame.pixels, config.width, config.height)
 }
 
 /// Render a scene and produce an audit bundle for sanity checking.
@@ -670,16 +573,11 @@ async fn render_with_audit_async(
     use crate::audit::*;
     use frustum_core::scene::SceneElement;
 
+    scene.validate()?;
     let renderer = Renderer::new().await?;
 
-    let aspect_ratio = config.width as f32 / config.height as f32;
-    let view_proj = scene.camera.view_projection_matrix(aspect_ratio);
-
-    // Compute camera basis vectors for billboarding
-    let (camera_right, camera_up) = compute_camera_basis(&scene.camera);
-
-    // Convert scene elements to vertices
-    let (mesh_vertices, point_vertices, line_vertices, labels, point_size) = scene_to_vertices(scene);
+    let batches = batch::build_batches(scene);
+    let view = View::of(&scene.camera, config);
 
     // Compute primitive counts
     let mut primitive_counts = PrimitiveCounts::default();
@@ -757,31 +655,19 @@ async fn render_with_audit_async(
         primitive_counts,
     };
 
-    // Render
-    let pixels = renderer.render_scene(&mesh_vertices, &point_vertices, &line_vertices, &labels, point_size, view_proj, camera_right, camera_up, scene.light.as_ref(), config)?;
+    let frame = renderer.render_scene(&batches, &view, scene.light.as_ref(), config, true)?;
 
-    // Compute geometry probes (simplified for now)
-    let geometry = GeometryProbes {
-        ndc_bounds: None, // TODO: compute from projected vertices
-        depth_stats: DepthStats {
-            min: 0.0,
-            max: 1.0,
-            mean: 0.5,
-            far_plane_percentage: 0.0,
-        },
-        degenerate_count: 0,
-        clipped_count: 0,
-        backface_count: 0,
-        geometry_visible: !mesh_vertices.is_empty() || !point_vertices.is_empty() || !line_vertices.is_empty(),
-        has_invalid_values: false,
-    };
+    let geometry = probes::geometry_probes(
+        &batches,
+        view.view_proj,
+        frame.depth.as_deref().unwrap_or_default(),
+    );
 
-    // Compute image metrics against the background as the pixels hold it
     let image_metrics = metrics::compute_image_metrics(
-        &pixels,
+        &frame.pixels,
         config.width,
         config.height,
-        background_in_output(config.background),
+        config.background,
     );
 
     // Check invariants
@@ -796,7 +682,7 @@ async fn render_with_audit_async(
     };
 
     // Encode to PNG
-    let png_data = encode_png(&pixels, config.width, config.height)?;
+    let png_data = encode_png(&frame.pixels, config.width, config.height)?;
 
     Ok((png_data, audit))
 }
@@ -818,56 +704,26 @@ async fn render_test_triangle_async(config: &RenderConfig) -> Result<Vec<u8>, Re
     // Hardcoded triangle in clip space (no transformation needed)
     // Normal points toward viewer (+Z)
     let normal = [0.0, 0.0, 1.0];
-    let vertices = vec![
-        Vertex {
-            position: [0.0, 0.5, 0.0],
-            normal,
-            color: [1.0, 0.0, 0.0],
-            cmap: NO_CMAP,
-        },
-        Vertex {
-            position: [-0.5, -0.5, 0.0],
-            normal,
-            color: [0.0, 1.0, 0.0],
-            cmap: NO_CMAP,
-        },
-        Vertex {
-            position: [0.5, -0.5, 0.0],
-            normal,
-            color: [0.0, 0.0, 1.0],
-            cmap: NO_CMAP,
-        },
-    ];
+    let corner = |position, color| Vertex { position, normal, color, cmap: NO_CMAP };
+    let batches = SceneBatches {
+        mesh: vec![
+            corner([0.0, 0.5, 0.0], [1.0, 0.0, 0.0]),
+            corner([-0.5, -0.5, 0.0], [0.0, 1.0, 0.0]),
+            corner([0.5, -0.5, 0.0], [0.0, 0.0, 1.0]),
+        ],
+        ..Default::default()
+    };
 
-    // Identity matrix for clip-space vertices
-    let view_proj = Mat4::IDENTITY;
+    // Identity transform for clip-space vertices
+    let view = View {
+        view_proj: Mat4::IDENTITY,
+        right: Vec3::X,
+        up: Vec3::Y,
+    };
 
-    let pixels = renderer.render_vertices(&vertices, None, view_proj, None, config)?;
+    let frame = renderer.render_scene(&batches, &view, None, config, false)?;
 
-    encode_png(&pixels, config.width, config.height)
-}
-
-/// Encode a linear colour component with the sRGB transfer function, as the
-/// `Rgba8UnormSrgb` render target does when it stores a value.
-fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-/// The background colour as it appears in the rendered pixels: the render
-/// pass clears with the linear `background`, and the target encodes RGB to
-/// sRGB on write. Alpha is stored unchanged.
-fn background_in_output(background: [f32; 4]) -> [f32; 4] {
-    [
-        linear_to_srgb(background[0]),
-        linear_to_srgb(background[1]),
-        linear_to_srgb(background[2]),
-        background[3],
-    ]
+    encode_png(&frame.pixels, config.width, config.height)
 }
 
 /// Compute camera basis vectors (right, up) for billboarding.
@@ -880,8 +736,9 @@ fn compute_camera_basis(camera: &frustum_core::Camera) -> (glam::Vec3, glam::Vec
     (view.row(0).truncate(), view.row(1).truncate())
 }
 
-/// Upload the colormap tables as one RGBA8 texture, one row per colormap in
-/// [`frustum_core::Colormap::ALL`] order, with a linear clamp-to-edge sampler.
+/// Upload the colormap tables as one sRGB-encoded RGBA8 texture, one row per
+/// colormap in [`frustum_core::Colormap::ALL`] order, with a linear
+/// clamp-to-edge sampler. Samples are decoded to linear light.
 fn create_colormap_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, wgpu::Sampler) {
     use frustum_core::{Colormap, COLORMAP_TABLE_LEN};
 
@@ -904,19 +761,19 @@ fn create_colormap_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu:
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         &pixels,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(width * 4),
             rows_per_image: Some(rows),
@@ -934,222 +791,6 @@ fn create_colormap_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu:
         ..Default::default()
     });
     (view, sampler)
-}
-
-/// Normalised position of a scalar in the material's range, or None when
-/// the scalar is not finite.
-fn scalar_to_t(scalar: f32, material: &frustum_core::ScalarMappedMaterial) -> Option<f32> {
-    if !scalar.is_finite() {
-        return None;
-    }
-    let [min, max] = material.range;
-    let t = if max > min {
-        (scalar - min) / (max - min)
-    } else {
-        0.5
-    };
-    Some(if material.clamp { t.clamp(0.0, 1.0) } else { t })
-}
-
-/// Get color for a scalar value using a material's colormap.
-fn scalar_to_color(
-    scalar: f32,
-    material: &frustum_core::ScalarMappedMaterial,
-) -> [f32; 3] {
-    use frustum_core::Colormap;
-
-    let Some(t) = scalar_to_t(scalar, material) else {
-        return [material.missing_color[0], material.missing_color[1], material.missing_color[2]];
-    };
-
-    if let Some(cmap) = Colormap::from_name(&material.colormap) {
-        cmap.sample(t)
-    } else {
-        // Unknown colormap, use grayscale
-        let v = t.clamp(0.0, 1.0);
-        [v, v, v]
-    }
-}
-
-/// Colormap coordinate `[t, row]` for a scalar, or NO_CMAP when the scalar is
-/// missing or the colormap name is unknown (the vertex colour applies then).
-fn scalar_to_cmap(
-    scalar: f32,
-    material: &frustum_core::ScalarMappedMaterial,
-) -> [f32; 2] {
-    use frustum_core::Colormap;
-
-    match (scalar_to_t(scalar, material), Colormap::from_name(&material.colormap)) {
-        (Some(t), Some(cmap)) => [t.clamp(0.0, 1.0), cmap.index() as f32],
-        _ => NO_CMAP,
-    }
-}
-
-/// Get solid color from a material (RGB).
-fn get_solid_color(material: &frustum_core::Material) -> [f32; 3] {
-    match material {
-        frustum_core::Material::Solid(m) => [m.color[0], m.color[1], m.color[2]],
-        frustum_core::Material::ScalarMapped(m) => {
-            // For scalar-mapped without scalars, use middle of range
-            scalar_to_color((m.range[0] + m.range[1]) / 2.0, m)
-        }
-    }
-}
-
-/// Convert scene elements to separate vertex arrays for meshes, points, lines, and labels.
-fn scene_to_vertices(scene: &Scene) -> (Vec<Vertex>, Vec<SimpleVertex>, Vec<SimpleVertex>, Vec<primitives::ExpandedLabel>, f32) {
-    use frustum_core::scene::SceneElement;
-    use glam::Vec3;
-
-    let mut mesh_vertices = Vec::new();
-    let mut point_vertices = Vec::new();
-    let mut line_vertices = Vec::new();
-    let mut labels = Vec::new();
-    let mut max_point_size = 4.0f32;
-
-    // Default colors for primitives without materials
-    let default_mesh_color = [0.7, 0.7, 0.7];
-    let default_point_color = [1.0, 0.5, 0.0]; // Orange
-    let default_line_color = [0.2, 0.8, 0.2];  // Green
-    let default_axis_color = [0.8, 0.8, 0.8];  // Light gray
-    let default_label_color = [0.9, 0.9, 0.9]; // Light gray for labels
-
-    for element in &scene.elements {
-        match element {
-            SceneElement::Mesh(mesh) => {
-                // Get material color or use scalar mapping
-                let material = mesh.material_id.as_ref().and_then(|id| scene.get_material(id));
-                let has_scalars = mesh.scalars.is_some();
-                let use_scalar_color = has_scalars && matches!(material, Some(frustum_core::Material::ScalarMapped(_)));
-
-                for chunk in mesh.indices.chunks(3) {
-                    let i0 = chunk[0] as usize;
-                    let i1 = chunk[1] as usize;
-                    let i2 = chunk[2] as usize;
-
-                    let p0 = Vec3::new(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2]);
-                    let p1 = Vec3::new(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2]);
-                    let p2 = Vec3::new(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2]);
-
-                    let edge1 = p1 - p0;
-                    let edge2 = p2 - p0;
-                    let face_normal = edge1.cross(edge2).normalize_or_zero();
-                    let use_mesh_normals = mesh.normals.is_some();
-
-                    for &index in chunk {
-                        let i = index as usize;
-                        let position = [mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2]];
-                        let normal = if use_mesh_normals {
-                            let normals = mesh.normals.as_ref().unwrap();
-                            [normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]]
-                        } else {
-                            face_normal.to_array()
-                        };
-
-                        let (color, cmap) = if use_scalar_color {
-                            let scalars = mesh.scalars.as_ref().unwrap();
-                            let scalar = scalars.get(i).copied().unwrap_or(0.0);
-                            if let Some(frustum_core::Material::ScalarMapped(sm)) = material {
-                                (scalar_to_color(scalar, sm), scalar_to_cmap(scalar, sm))
-                            } else {
-                                (default_mesh_color, NO_CMAP)
-                            }
-                        } else if let Some(mat) = material {
-                            (get_solid_color(mat), NO_CMAP)
-                        } else {
-                            (default_mesh_color, NO_CMAP)
-                        };
-
-                        mesh_vertices.push(Vertex { position, normal, color, cmap });
-                    }
-                }
-            }
-            SceneElement::PointCloud(pc) => {
-                max_point_size = max_point_size.max(pc.point_size);
-                let point_count = pc.positions.len() / 3;
-
-                let material = pc.material_id.as_ref().and_then(|id| scene.get_material(id));
-                let has_scalars = pc.scalars.is_some();
-                let use_scalar_color = has_scalars && matches!(material, Some(frustum_core::Material::ScalarMapped(_)));
-
-                for i in 0..point_count {
-                    let color = if use_scalar_color {
-                        let scalars = pc.scalars.as_ref().unwrap();
-                        let scalar = scalars.get(i).copied().unwrap_or(0.0);
-                        if let Some(frustum_core::Material::ScalarMapped(sm)) = material {
-                            scalar_to_color(scalar, sm)
-                        } else {
-                            default_point_color
-                        }
-                    } else if let Some(mat) = material {
-                        get_solid_color(mat)
-                    } else {
-                        default_point_color
-                    };
-
-                    point_vertices.push(SimpleVertex {
-                        position: [pc.positions[i * 3], pc.positions[i * 3 + 1], pc.positions[i * 3 + 2]],
-                        color,
-                    });
-                }
-            }
-            SceneElement::Polyline(line) => {
-                let vertex_count = line.positions.len() / 3;
-
-                let material = line.material_id.as_ref().and_then(|id| scene.get_material(id));
-                let color = material.map(|m| get_solid_color(m)).unwrap_or(default_line_color);
-
-                for i in 0..(vertex_count.saturating_sub(1)) {
-                    line_vertices.push(SimpleVertex {
-                        position: [line.positions[i * 3], line.positions[i * 3 + 1], line.positions[i * 3 + 2]],
-                        color,
-                    });
-                    line_vertices.push(SimpleVertex {
-                        position: [line.positions[(i + 1) * 3], line.positions[(i + 1) * 3 + 1], line.positions[(i + 1) * 3 + 2]],
-                        color,
-                    });
-                }
-            }
-            SceneElement::Axes(axes) => {
-                let (polylines, axis_labels) = axes.expand();
-                let color = default_axis_color; // Axes always use default color (per spec: SolidMaterial only)
-
-                for line in polylines {
-                    let vertex_count = line.positions.len() / 3;
-                    for i in 0..(vertex_count.saturating_sub(1)) {
-                        line_vertices.push(SimpleVertex {
-                            position: [line.positions[i * 3], line.positions[i * 3 + 1], line.positions[i * 3 + 2]],
-                            color,
-                        });
-                        line_vertices.push(SimpleVertex {
-                            position: [line.positions[(i + 1) * 3], line.positions[(i + 1) * 3 + 1], line.positions[(i + 1) * 3 + 2]],
-                            color,
-                        });
-                    }
-                }
-
-                // Convert axis labels to expanded labels for rendering
-                // Default label size based on scene bounds extent
-                let extent = [
-                    scene.bounds.max[0] - scene.bounds.min[0],
-                    scene.bounds.max[1] - scene.bounds.min[1],
-                    scene.bounds.max[2] - scene.bounds.min[2],
-                ];
-                let label_size = extent.iter().cloned().fold(0.0f32, f32::max) * 0.03;
-
-                for label in axis_labels {
-                    labels.push(primitives::ExpandedLabel {
-                        position: label.position,
-                        text: label.text,
-                        size: label_size,
-                        color: default_label_color,
-                    });
-                }
-            }
-        }
-    }
-
-    (mesh_vertices, point_vertices, line_vertices, labels, max_point_size)
 }
 
 fn encode_png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, RenderError> {

@@ -1,5 +1,8 @@
 //! Primitive rendering pipelines for points, lines, meshes, and text.
 
+// The deprecated pipelines are defined and implemented in this module
+#![allow(deprecated)]
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::borrow::Cow;
@@ -8,6 +11,7 @@ use wgpu::util::DeviceExt;
 use crate::font::{self, ATLAS_HEIGHT, ATLAS_WIDTH, CHAR_HEIGHT, CHAR_WIDTH};
 
 /// Simple vertex with just position and color (for points and lines).
+#[deprecated(note = "the renderer draws points and lines as pixel-sized quads and no longer uses this type")]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct SimpleVertex {
@@ -56,7 +60,9 @@ struct LineUniforms {
     _padding1: [f32; 4],      // 16 bytes
 }
 
-/// Point rendering pipeline using billboarded quads.
+/// Point rendering pipeline using billboarded quads of one world-space
+/// size for all points.
+#[deprecated(note = "the renderer draws points and lines as pixel-sized quads and no longer uses this type")]
 pub struct PointPipeline {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
@@ -190,7 +196,8 @@ impl PointPipeline {
     }
 }
 
-/// Line rendering pipeline.
+/// Line rendering pipeline drawing one-pixel lines.
+#[deprecated(note = "the renderer draws points and lines as pixel-sized quads and no longer uses this type")]
 pub struct LinePipeline {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
@@ -368,7 +375,7 @@ pub struct ExpandedLabel {
     pub text: String,
     /// Text height in world units.
     pub size: f32,
-    /// Text color (RGB).
+    /// Text color (sRGB).
     pub color: [f32; 3],
 }
 
@@ -385,11 +392,7 @@ pub struct TextPipeline {
 
 impl TextPipeline {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let shader_source = include_str!("shaders/text.wgsl");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Text Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
-        });
+        let shader = crate::screen::create_shader(device, "Text Shader", &[include_str!("shaders/text.wgsl")]);
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Text Uniform Buffer"),

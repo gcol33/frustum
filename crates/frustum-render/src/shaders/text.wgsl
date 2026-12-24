@@ -58,5 +58,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    return vec4<f32>(in.color * tex_color.rgb, tex_color.a);
+    return vec4<f32>(srgb_to_linear(in.color) * tex_color.rgb, tex_color.a);
 }

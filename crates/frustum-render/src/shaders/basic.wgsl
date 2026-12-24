@@ -19,7 +19,7 @@ var cmap_sampler: sampler;
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
+    @location(2) color: vec3<f32>,     // sRGB
     @location(3) cmap: vec2<f32>,      // x = scalar in [0,1], y = colormap row (< 0: use color)
 }
 
@@ -40,14 +40,20 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
-// Base colour: the colormap sampled at the interpolated scalar, or the
-// interpolated vertex colour where no colormap applies
+// Base colour in linear light: the colormap sampled at the interpolated
+// scalar, or the interpolated vertex colour where no colormap applies.
+// The colormap texture is sRGB-encoded and decoded by the sampler; table
+// entry i sits at the texel centre (i + 0.5) / n, so t in [0, 1] spans the
+// centres of the first and last texel.
 fn base_color(in: VertexOutput) -> vec3<f32> {
-    let rows = f32(textureDimensions(cmap_tex).y);
-    let uv = vec2<f32>(in.cmap.x, (in.cmap.y + 0.5) / rows);
+    let size = vec2<f32>(textureDimensions(cmap_tex));
+    let uv = vec2<f32>(
+        (in.cmap.x * (size.x - 1.0) + 0.5) / size.x,
+        (in.cmap.y + 0.5) / size.y,
+    );
     let mapped = textureSample(cmap_tex, cmap_sampler, uv).rgb;
     let use_cmap = in.cmap.y >= 0.0 && in.cmap.x >= 0.0;
-    return select(in.color, mapped, use_cmap);
+    return select(srgb_to_linear(in.color), mapped, use_cmap);
 }
 
 @fragment

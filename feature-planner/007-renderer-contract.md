@@ -91,6 +91,8 @@ This enables HiDPI support without changing geometry definitions.
 
 - Internal computations may use linear color space
 - Output image is sRGB
+- Color inputs (material colors, colormap tables, `background_color`) are sRGB-encoded: an unlit primitive and an opaque background appear in the image with the values they were given
+- Lambertian shading multiplies the color in linear light
 - No color space configuration in RenderConfig
 
 ---

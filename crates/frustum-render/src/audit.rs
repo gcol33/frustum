@@ -75,31 +75,47 @@ pub struct PrimitiveCounts {
 }
 
 /// Numeric geometry probes computed during rendering.
+///
+/// The counts cover mesh triangles, line segments (those of axes included)
+/// and points; text labels are not counted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeometryProbes {
-    /// Bounding box of rendered geometry in NDC space.
+    /// Bounding box in NDC space of all vertices in front of the camera,
+    /// before clipping, so it can extend beyond the [-1, 1] range. None when
+    /// there is no such vertex.
     pub ndc_bounds: Option<BoundsSummary>,
     /// Depth range statistics.
     pub depth_stats: DepthStats,
-    /// Number of degenerate primitives (zero-area triangles, etc.).
+    /// Number of degenerate primitives: triangles of zero area and line
+    /// segments of zero length.
     pub degenerate_count: u32,
-    /// Number of primitives clipped by near/far planes.
+    /// Number of non-degenerate primitives with at least one vertex in
+    /// front of the near plane or beyond the far plane.
     pub clipped_count: u32,
-    /// Number of back-facing triangles (culled).
+    /// Number of non-degenerate triangles wound clockwise on screen, which
+    /// back-face culling removes.
     pub backface_count: u32,
-    /// Whether any geometry intersects the view frustum.
+    /// Whether any non-degenerate primitive may intersect the view frustum:
+    /// false only when every primitive lies entirely outside one of its six
+    /// planes.
     pub geometry_visible: bool,
-    /// Whether any NaN or Inf values were detected.
+    /// Whether any vertex projected to a NaN or Inf coordinate. Primitives
+    /// with such a vertex are left out of the other probes.
     pub has_invalid_values: bool,
 }
 
-/// Depth buffer statistics.
+/// Depth buffer statistics, with depth 0 at the near plane and 1 at the far
+/// plane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DepthStats {
+    /// Smallest depth among the pixels geometry was drawn to.
     pub min: f32,
+    /// Largest depth among the pixels geometry was drawn to.
     pub max: f32,
+    /// Mean depth over the pixels geometry was drawn to.
     pub mean: f32,
-    /// Percentage of pixels at far plane (nothing rendered).
+    /// Percentage of pixels at far plane (nothing rendered). When it is 100,
+    /// `min`, `max` and `mean` are 1.
     pub far_plane_percentage: f32,
 }
 

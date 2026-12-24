@@ -222,7 +222,8 @@ fn check_geometry_invariants(
 
     // Check clipped primitives
     if geometry.clipped_count > 0 {
-        let total = metadata.primitive_counts.total_triangles;
+        let counts = &metadata.primitive_counts;
+        let total = counts.total_triangles + counts.total_line_segments + counts.total_points;
         let pct = if total > 0 {
             (geometry.clipped_count as f32 / total as f32) * 100.0
         } else {

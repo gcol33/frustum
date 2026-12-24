@@ -12,11 +12,11 @@ It is a Rust workspace of two crates. `frustum-core` holds the scene model and t
 
 Frustum supports:
 
-- **Geometry.** Point clouds, polylines, triangle meshes and axis bundles with ticks and labels. Axes expand to lines and text before rendering.
+- **Geometry.** Point clouds, polylines, triangle meshes and axis bundles with ticks and labels. Axes expand to lines and text before rendering. Point sizes and line widths are in pixels and belong to each point cloud, polyline or axis bundle.
 - **Isosurfaces.** `marching_cubes()` turns a regular scalar volume into a mesh at one iso-value, with normals from the field gradient, and `marching_cubes_multi()` extracts several iso-values at once.
-- **Colour.** A solid material or a scalar-mapped material with the viridis, plasma, inferno, magma or cividis colormap over an explicit range.
-- **Shading.** One directional light with Lambertian shading, or flat colour when the scene has no light.
-- **Render checks.** `render_with_audit()` returns the PNG together with an audit bundle: the GPU backend and adapter, a hash of the scene, primitive counts, image statistics and the result of invariant checks on the scene, camera, geometry and image.
+- **Colour.** A solid material or a scalar-mapped material with the viridis, plasma, inferno, magma or cividis colormap over an explicit range. Material, colormap and background colours are sRGB values and reach the image unchanged where no light applies.
+- **Shading.** One directional light with Lambertian shading computed in linear light, or flat colour when the scene has no light.
+- **Render checks.** `render_with_audit()` returns the PNG together with an audit bundle: the GPU backend and adapter, a hash of the scene, primitive counts, geometry probes (bounds in normalised device coordinates, depth statistics read from the depth buffer, counts of clipped, degenerate and back-facing primitives), image statistics and the result of invariant checks on the scene, camera, geometry and image.
 
 The mathematical choices of the isosurface extraction (asymptotic decider for ambiguous cubes, linear interpolation in world space, gradient normals) are written down in `feature-planner/003-marching-cubes.md`, and the scene fields and their validation rules in `feature-planner/SCHEMA-INVENTORY.md`. Golden-image tests in `crates/frustum-render/tests/` compare a rendered cube and triangle against stored images within a per-pixel tolerance.
 
@@ -30,7 +30,7 @@ cargo add frustum-core frustum-render
 
 The crates use the 2021 edition. Taking both from crates.io keeps one copy of `frustum-core` in the build, since `frustum-render` depends on the published one.
 
-Rendering needs a GPU adapter that wgpu can open; without one `render_to_png()` returns `RenderError::AdapterCreation`. Rendering is headless and needs no window or display.
+Rendering needs a GPU adapter that wgpu can open; without one `render_to_png()` returns `RenderError::AdapterCreation`. Rendering is headless and needs no window or display. A scene whose arrays do not fit together, such as a mesh index past the last vertex or normals of a different length than the positions, is rejected with `RenderError::InvalidScene` before anything is drawn; `Scene::validate()` runs the same check on its own.
 
 ## Usage
 
