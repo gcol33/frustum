@@ -543,8 +543,8 @@ impl TextPipeline {
         let char_height = label.size;
         let char_width = char_height * char_aspect;
 
-        // Calculate total width for centering (optional: left-aligned for now)
-        let total_width = label.text.len() as f32 * char_width;
+        // Total width for centering: one cell per character
+        let total_width = label.text.chars().count() as f32 * char_width;
         let start_x = -total_width / 2.0;
 
         for (i, c) in label.text.chars().enumerate() {
@@ -667,5 +667,27 @@ impl TextPipeline {
         render_pass.set_bind_group(0, &bind_group, &[]);
         render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         render_pass.draw(0..all_vertices.len() as u32, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_label_with_non_ascii_text_is_centred() {
+        let label = ExpandedLabel {
+            position: [0.0, 0.0, 0.0],
+            text: "5\u{00B0}".to_string(),
+            size: 1.0,
+            color: [1.0, 1.0, 1.0],
+        };
+
+        let vertices = TextPipeline::generate_label_vertices(&label);
+        assert_eq!(vertices.len(), 12);
+
+        let min_x = vertices.iter().map(|v| v.offset[0]).fold(f32::INFINITY, f32::min);
+        let max_x = vertices.iter().map(|v| v.offset[0]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_x + max_x).abs() < 1e-6, "label spans {} to {}", min_x, max_x);
     }
 }

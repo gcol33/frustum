@@ -27,12 +27,10 @@ pub const CHAR_COUNT: u32 = (LAST_CHAR - FIRST_CHAR + 1) as u32; // 95 character
 /// Get UV coordinates for a character.
 /// Returns (u0, v0, u1, v1) normalized to [0, 1].
 pub fn char_uvs(c: char) -> [f32; 4] {
-    let code = c as u8;
-    let index = if code >= FIRST_CHAR && code <= LAST_CHAR {
-        (code - FIRST_CHAR) as u32
-    } else {
+    let index = match u8::try_from(c as u32) {
+        Ok(code) if (FIRST_CHAR..=LAST_CHAR).contains(&code) => (code - FIRST_CHAR) as u32,
         // Unknown character: use '?' (0x3F)
-        ('?' as u8 - FIRST_CHAR) as u32
+        _ => (b'?' - FIRST_CHAR) as u32,
     };
 
     let col = index % CHARS_PER_ROW;
@@ -245,5 +243,13 @@ mod tests {
         let uvs_unknown = char_uvs('\u{00FF}');
         let uvs_question = char_uvs('?');
         assert_eq!(uvs_unknown, uvs_question);
+    }
+
+    #[test]
+    fn test_char_above_latin1_falls_back() {
+        // U+0141 has the low byte 0x41 ('A'), U+2030 the low byte 0x30 ('0')
+        let uvs_question = char_uvs('?');
+        assert_eq!(char_uvs('\u{0141}'), uvs_question);
+        assert_eq!(char_uvs('\u{2030}'), uvs_question);
     }
 }
