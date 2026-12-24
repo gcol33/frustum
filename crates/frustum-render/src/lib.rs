@@ -848,16 +848,13 @@ async fn render_test_triangle_async(config: &RenderConfig) -> Result<Vec<u8>, Re
 }
 
 /// Compute camera basis vectors (right, up) for billboarding.
+///
+/// These are the world-space directions of the view-space X and Y axes,
+/// read from the rows of the view matrix so that billboards share the
+/// camera's orientation, including its `up` vector.
 fn compute_camera_basis(camera: &frustum_core::Camera) -> (glam::Vec3, glam::Vec3) {
-    let position = glam::Vec3::from_array(camera.position);
-    let target = glam::Vec3::from_array(camera.target);
-    let world_up = glam::Vec3::Y;
-
-    let forward = (target - position).normalize();
-    let right = forward.cross(world_up).normalize();
-    let up = right.cross(forward);
-
-    (right, up)
+    let view = camera.view_matrix();
+    (view.row(0).truncate(), view.row(1).truncate())
 }
 
 /// Upload the colormap tables as one RGBA8 texture, one row per colormap in
@@ -1168,5 +1165,42 @@ mod tests {
         assert!(png_data.len() > 1000, "PNG seems too small");
 
         println!("Generated PNG: {} bytes", png_data.len());
+    }
+
+    #[test]
+    fn test_camera_basis_follows_camera_up() {
+        let mut camera = frustum_core::Camera::perspective([5.0, 0.0, 0.0], [0.0, 0.0, 0.0], 45.0);
+        camera.up = [0.0, 0.0, 1.0];
+
+        let (right, up) = compute_camera_basis(&camera);
+
+        assert!((up - glam::Vec3::Z).length() < 1e-5, "up = {:?}", up);
+        assert!((right - glam::Vec3::Y).length() < 1e-5, "right = {:?}", right);
+    }
+
+    #[test]
+    fn test_camera_basis_matches_view_matrix() {
+        let mut camera = frustum_core::Camera::perspective([1.0, 4.0, 2.0], [0.0, 0.5, 0.0], 45.0);
+        camera.up = [0.2, 0.1, 1.0];
+
+        let (right, up) = compute_camera_basis(&camera);
+        let view = camera.view_matrix();
+
+        let right_view = view.transform_vector3(right);
+        let up_view = view.transform_vector3(up);
+        assert!((right_view - glam::Vec3::X).length() < 1e-5, "right in view space = {:?}", right_view);
+        assert!((up_view - glam::Vec3::Y).length() < 1e-5, "up in view space = {:?}", up_view);
+    }
+
+    #[test]
+    fn test_camera_basis_top_down_view_is_finite() {
+        let mut camera = frustum_core::Camera::orthographic([0.0, 5.0, 0.0], [0.0, 0.0, 0.0], 4.0);
+        camera.up = [0.0, 0.0, -1.0];
+
+        let (right, up) = compute_camera_basis(&camera);
+
+        assert!(right.is_finite() && up.is_finite(), "right = {:?}, up = {:?}", right, up);
+        assert!((right - glam::Vec3::X).length() < 1e-5, "right = {:?}", right);
+        assert!((up - glam::Vec3::NEG_Z).length() < 1e-5, "up = {:?}", up);
     }
 }
