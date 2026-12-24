@@ -141,6 +141,7 @@ fn test_cube_golden() {
         );
     } else {
         // Save as new golden image
+        fs::create_dir_all(golden_dir()).expect("Failed to create golden directory");
         fs::write(&golden_path, &png_data).expect("Failed to write golden image");
         println!(
             "Created new golden image: {} ({} bytes)",
@@ -180,6 +181,7 @@ fn test_triangle_golden() {
             golden_path.display()
         );
     } else {
+        fs::create_dir_all(golden_dir()).expect("Failed to create golden directory");
         fs::write(&golden_path, &png_data).expect("Failed to write golden image");
         println!(
             "Created new golden image: {} ({} bytes)",
