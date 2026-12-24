@@ -776,12 +776,12 @@ async fn render_with_audit_async(
         has_invalid_values: false,
     };
 
-    // Compute image metrics
+    // Compute image metrics against the background as the pixels hold it
     let image_metrics = metrics::compute_image_metrics(
         &pixels,
         config.width,
         config.height,
-        config.background,
+        background_in_output(config.background),
     );
 
     // Check invariants
@@ -845,6 +845,29 @@ async fn render_test_triangle_async(config: &RenderConfig) -> Result<Vec<u8>, Re
     let pixels = renderer.render_vertices(&vertices, None, view_proj, None, config)?;
 
     encode_png(&pixels, config.width, config.height)
+}
+
+/// Encode a linear colour component with the sRGB transfer function, as the
+/// `Rgba8UnormSrgb` render target does when it stores a value.
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// The background colour as it appears in the rendered pixels: the render
+/// pass clears with the linear `background`, and the target encodes RGB to
+/// sRGB on write. Alpha is stored unchanged.
+fn background_in_output(background: [f32; 4]) -> [f32; 4] {
+    [
+        linear_to_srgb(background[0]),
+        linear_to_srgb(background[1]),
+        linear_to_srgb(background[2]),
+        background[3],
+    ]
 }
 
 /// Compute camera basis vectors (right, up) for billboarding.

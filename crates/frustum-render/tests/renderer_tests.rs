@@ -1332,3 +1332,103 @@ fn test_text_produces_visible_output() {
         "Axes geometry should be visible"
     );
 }
+
+// ============================================================================
+// Audit Accuracy Tests
+// ============================================================================
+
+#[test]
+fn test_audit_reports_infinite_mesh_vertex_as_error() {
+    init_logger();
+
+    let mesh = Mesh::new(
+        vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, f32::INFINITY, 0.0],
+        vec![0, 1, 2],
+    );
+    let scene = Scene::new(
+        test_camera(),
+        Bounds {
+            min: [-1.0, -1.0, -1.0],
+            max: [1.0, 1.0, 1.0],
+        },
+    )
+    .add_mesh(mesh);
+
+    let (_, audit) = render_with_audit(&scene, &test_config()).unwrap();
+
+    assert!(
+        audit
+            .invariants
+            .errors
+            .iter()
+            .any(|e| e.message.contains("NaN or Inf")),
+        "Infinite vertex position should be an invariant error: {:?}",
+        audit.invariants
+    );
+}
+
+#[test]
+fn test_audit_reports_non_finite_vertex_after_out_of_bounds_vertex() {
+    init_logger();
+
+    let mesh = Mesh::new(
+        vec![5.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, f32::NAN, 0.0],
+        vec![0, 1, 2],
+    );
+    let scene = Scene::new(
+        test_camera(),
+        Bounds {
+            min: [-1.0, -1.0, -1.0],
+            max: [1.0, 1.0, 1.0],
+        },
+    )
+    .add_mesh(mesh);
+
+    let (_, audit) = render_with_audit(&scene, &test_config()).unwrap();
+
+    assert!(
+        audit
+            .invariants
+            .errors
+            .iter()
+            .any(|e| e.message.contains("NaN or Inf")),
+        "NaN vertex after an out-of-bounds vertex should still be an error: {:?}",
+        audit.invariants
+    );
+    assert!(
+        audit
+            .invariants
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("outside world bounds")),
+        "Out-of-bounds vertex should still be a warning: {:?}",
+        audit.invariants
+    );
+}
+
+#[test]
+fn test_audit_background_percentage_for_empty_scene() {
+    init_logger();
+
+    let scene = Scene::new(
+        test_camera(),
+        Bounds {
+            min: [-1.0, -1.0, -1.0],
+            max: [1.0, 1.0, 1.0],
+        },
+    );
+
+    for background in [[0.1, 0.1, 0.15, 1.0], [0.2, 0.4, 0.6, 1.0], [1.0, 1.0, 1.0, 1.0]] {
+        let config = RenderConfig {
+            width: 64,
+            height: 64,
+            background,
+        };
+        let (_, audit) = render_with_audit(&scene, &config).unwrap();
+        assert_eq!(
+            audit.image_metrics.background_percentage, 100.0,
+            "Empty scene with background {:?} should be 100% background",
+            background
+        );
+    }
+}

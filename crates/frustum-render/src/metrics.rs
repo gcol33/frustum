@@ -6,6 +6,8 @@
 use crate::audit::{ColorHistogram, ImageMetrics};
 
 /// Compute image metrics from RGBA pixel data.
+///
+/// `background` is the background colour in the encoding of `pixels`.
 pub fn compute_image_metrics(
     pixels: &[u8],
     width: u32,

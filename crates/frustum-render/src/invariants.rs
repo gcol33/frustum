@@ -47,28 +47,14 @@ fn check_scene_invariants(
     for (i, element) in scene.elements.iter().enumerate() {
         match element {
             SceneElement::Mesh(mesh) => {
+                // Each finding is reported once per mesh
+                let mut out_of_bounds_reported = false;
+
                 for chunk in mesh.positions.chunks(3) {
                     if chunk.len() == 3 {
                         let x = chunk[0];
                         let y = chunk[1];
                         let z = chunk[2];
-
-                        if x < bounds.min[0]
-                            || x > bounds.max[0]
-                            || y < bounds.min[1]
-                            || y > bounds.max[1]
-                            || z < bounds.min[2]
-                            || z > bounds.max[2]
-                        {
-                            results.warning(
-                                InvariantCategory::Scene,
-                                format!(
-                                    "Mesh {} has vertex ({:.2}, {:.2}, {:.2}) outside world bounds",
-                                    i, x, y, z
-                                ),
-                            );
-                            break; // Only report once per mesh
-                        }
 
                         // Check for NaN/Inf
                         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
@@ -77,6 +63,24 @@ fn check_scene_invariants(
                                 format!("Mesh {} contains NaN or Inf vertex positions", i),
                             );
                             break;
+                        }
+
+                        if !out_of_bounds_reported
+                            && (x < bounds.min[0]
+                                || x > bounds.max[0]
+                                || y < bounds.min[1]
+                                || y > bounds.max[1]
+                                || z < bounds.min[2]
+                                || z > bounds.max[2])
+                        {
+                            results.warning(
+                                InvariantCategory::Scene,
+                                format!(
+                                    "Mesh {} has vertex ({:.2}, {:.2}, {:.2}) outside world bounds",
+                                    i, x, y, z
+                                ),
+                            );
+                            out_of_bounds_reported = true;
                         }
                     }
                 }
